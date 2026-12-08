@@ -52,6 +52,27 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--input-json", help="Path to JSON uplift cohort payload")
     eval_p.add_argument("--cohort-key", default="healthy", choices=["healthy", "empty_treatment", "all_negative"])
 
+    sc_p = sub.add_parser(
+        "scaleup",
+        help="Cut-off scale-up workflow: evidence ingest, verdict, readback, withdrawal",
+    )
+    sc_p.add_argument(
+        "--action",
+        default="demo",
+        choices=["demo", "evidence", "decide", "read", "list"],
+    )
+    sc_p.add_argument("--input-json", help="Path to JSON payload for evidence/decide actions")
+    sc_p.add_argument("--exp-id", help="Experiment identifier for decide/list actions")
+    sc_p.add_argument("--cutoff-utc", help="Store cut-off timestamp (UTC) for decide")
+    sc_p.add_argument("--order-id", help="Order identifier for evidence ingestion")
+    sc_p.add_argument(
+        "--event-type",
+        help="PENDING | ALTERATION | WITHDRAWAL for evidence ingestion",
+    )
+    sc_p.add_argument("--detail", default="", help="Free-text evidence detail")
+    sc_p.add_argument("--current-trial-quota", type=int, default=0)
+    sc_p.add_argument("--decision-id", help="Decision identifier for read action")
+
     return parser
 
 
@@ -119,6 +140,51 @@ def _execute_command(args: argparse.Namespace) -> dict[str, Any]:
             control_dict = pair["control"]
             treatment_dict = pair["treatment"]
         return orch.run_uplift_analysis(control_dict, treatment_dict)
+
+    if args.command == "scaleup":
+        if args.action == "demo":
+            return orch.run_scaleup_workflow()
+        if args.action == "evidence":
+            if args.input_json:
+                payload = load_json_resource(Path(args.input_json))
+            else:
+                missing = [
+                    name
+                    for name, value in (
+                        ("exp_id", args.exp_id),
+                        ("order_id", args.order_id),
+                        ("event_type", args.event_type),
+                    )
+                    if not value
+                ]
+                if missing:
+                    raise ValueError(f"scaleup evidence requires: {', '.join(missing)}")
+                payload = {
+                    "exp_id": args.exp_id,
+                    "order_id": args.order_id,
+                    "event_type": args.event_type,
+                    "detail": args.detail,
+                }
+            return orch.ingest_alteration_evidence(payload)
+        if args.action == "decide":
+            if args.input_json:
+                payload = load_json_resource(Path(args.input_json))
+            else:
+                if not args.exp_id or not args.cutoff_utc:
+                    raise ValueError("scaleup decide requires --exp-id and --cutoff-utc")
+                payload = {
+                    "exp_id": args.exp_id,
+                    "cutoff_utc": args.cutoff_utc,
+                    "current_trial_quota": args.current_trial_quota,
+                }
+            return orch.decide_scale_up(payload)
+        if args.action == "read":
+            if not args.decision_id:
+                raise ValueError("scaleup read requires --decision-id")
+            return orch.read_scale_up_decision(args.decision_id)
+        if args.action == "list":
+            return orch.list_scale_up_decisions(args.exp_id)
+        raise ValueError(f"Unsupported scaleup action: {args.action}")
 
     raise ValueError(f"Unsupported CLI command: {args.command}")
 

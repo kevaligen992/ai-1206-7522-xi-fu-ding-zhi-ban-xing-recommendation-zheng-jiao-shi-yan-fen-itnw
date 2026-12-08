@@ -9,7 +9,7 @@ import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from tailor_fit_ab.bespoke_req_router.contracts import RequestValidationError
 from tailor_fit_ab.block_ortho_matrix.contracts import MatrixArbitrationError
@@ -18,8 +18,14 @@ from tailor_fit_ab.alter_fault_breaker.contracts import BreakerValidationError
 from tailor_fit_ab.fit_srm_watchdog.contracts import SrmValidationError
 from tailor_fit_ab.fit_srm_watchdog.service import build_observations_from_dicts
 from tailor_fit_ab.pipeline import TailorFitOrchestrator
+from tailor_fit_ab.scaleup_decision.contracts import ScaleupValidationError
 from tailor_fit_ab.suit_exp_registry.contracts import RegistryValidationError
-from tailor_fit_ab.suit_wal_store import RevisionConflictError, StorageContractError
+from tailor_fit_ab.suit_wal_store import (
+    AlterationStateConflictError,
+    ExperimentNotActiveError,
+    RevisionConflictError,
+    StorageContractError,
+)
 from tailor_fit_ab.tailor_ab_probe.contracts import ProbeSuiteConfig, ProbeValidationError
 from tailor_fit_ab.tailor_uplift_eval.contracts import UpliftValidationError
 
@@ -37,6 +43,11 @@ ROUTE_CATALOG = (
     {"method": "POST", "path": "/api/tailor/ledger/snapshot", "summary": "Export atomic fsync + os.replace JSON ledger snapshot"},
     {"method": "POST", "path": "/api/tailor/probe/audit", "summary": "Run offline sensitivity, SRM calibration, and OOD probe"},
     {"method": "POST", "path": "/api/tailor/pipeline/run", "summary": "Run full routing + arbitration + breaker + ledger pipeline"},
+    {"method": "POST", "path": "/api/tailor/scaleup/evidence", "summary": "Ingest idempotent alteration evidence (report, retry, withdrawal)"},
+    {"method": "GET", "path": "/api/tailor/scaleup/evidence", "summary": "List alteration evidence rows for an experiment"},
+    {"method": "POST", "path": "/api/tailor/scaleup/decide", "summary": "Produce a cut-off scale-up decision with frozen version and order evidence"},
+    {"method": "GET", "path": "/api/tailor/scaleup/decision", "summary": "Read back a scale-up decision with live version/evidence revalidation"},
+    {"method": "GET", "path": "/api/tailor/scaleup/decisions", "summary": "List scale-up decisions, optionally filtered by experiment"},
 )
 
 VALIDATION_ERRORS = (
@@ -46,11 +57,18 @@ VALIDATION_ERRORS = (
     BreakerValidationError,
     UpliftValidationError,
     RegistryValidationError,
+    ScaleupValidationError,
     ProbeValidationError,
     StorageContractError,
     KeyError,
     TypeError,
     ValueError,
+)
+
+CONFLICT_ERRORS = (
+    RevisionConflictError,
+    ExperimentNotActiveError,
+    AlterationStateConflictError,
 )
 
 
@@ -129,6 +147,45 @@ def make_request_handler(orchestrator: TailorFitOrchestrator) -> type[BaseHTTPRe
                 )
                 return
 
+            if path == "/api/tailor/scaleup/evidence":
+                query = parse_qs(parsed_url.query)
+                exp_id = (query.get("exp_id") or [""])[0].strip()
+                if not exp_id:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Missing query parameter: exp_id", "code": "INVALID_INPUT"},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    orchestrator.list_alteration_evidence(exp_id),
+                )
+                return
+
+            if path == "/api/tailor/scaleup/decision":
+                query = parse_qs(parsed_url.query)
+                decision_id = (query.get("decision_id") or [""])[0].strip()
+                if not decision_id:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Missing query parameter: decision_id", "code": "INVALID_INPUT"},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    orchestrator.read_scale_up_decision(decision_id),
+                )
+                return
+
+            if path == "/api/tailor/scaleup/decisions":
+                query = parse_qs(parsed_url.query)
+                exp_id = (query.get("exp_id") or [None])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    orchestrator.list_scale_up_decisions(exp_id),
+                )
+                return
+
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"error": "Route not found", "path": path},
@@ -150,6 +207,8 @@ def make_request_handler(orchestrator: TailorFitOrchestrator) -> type[BaseHTTPRe
                     "/api/tailor/ledger/snapshot": self._handle_snapshot,
                     "/api/tailor/probe/audit": self._handle_probe,
                     "/api/tailor/pipeline/run": lambda data: orchestrator.run_pipeline_for_request(data),
+                    "/api/tailor/scaleup/evidence": lambda data: orchestrator.ingest_alteration_evidence(data),
+                    "/api/tailor/scaleup/decide": lambda data: orchestrator.decide_scale_up(data),
                 }
                 handler = handlers.get(path)
                 if handler is None:
@@ -157,12 +216,12 @@ def make_request_handler(orchestrator: TailorFitOrchestrator) -> type[BaseHTTPRe
                     return
                 result = handler(body)
                 self._send_json(HTTPStatus.OK, result)
-            except RevisionConflictError as exc:
+            except CONFLICT_ERRORS as exc:
                 self._send_json(
                     HTTPStatus.CONFLICT,
                     {
                         "error": str(exc),
-                        "code": "STALE_REVISION_CONFLICT",
+                        "code": type(exc).__name__,
                     },
                 )
             except VALIDATION_ERRORS as exc:

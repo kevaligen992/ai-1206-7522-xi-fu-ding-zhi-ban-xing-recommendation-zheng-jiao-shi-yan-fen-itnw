@@ -161,4 +161,7 @@ class SuitExpRegistry:
             invalidated_caches=invalidated,
             degraded_storage=self.store.degraded_storage,
             fallback_reason=self.store.fallback_reason,
+            invalidated_scaleup_decisions=tuple(
+                outcome.get("invalidated_scaleup_decisions", ())
+            ),
         )

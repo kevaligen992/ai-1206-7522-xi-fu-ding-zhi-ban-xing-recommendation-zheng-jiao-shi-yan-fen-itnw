@@ -46,3 +46,15 @@
   - `TELEMETRY_ZNORM_OOD`：Welford 标准化偏移超限
   - `STALE_REVISION_CONFLICT`：乐观锁版本号过期
   - `DEGRADED_STORAGE_FALLBACK`：主库路径被阻塞或不可写，已自动切换至临时目录 SQLite 库
+
+### 1.6 门店截单扩量决策契约 (`scaleup_decision`)
+- 返修证据按 `(exp_id, order_id)` 唯一键落库，证据状态机为 `PENDING`（仍在改衣）→ `CLOSED_CLEAN`（一次合身成交）/ `ALTERATION`（发生返修）→ `WITHDRAWN`（撤回）。同状态重复回传只累加 `retry_count`，`ingest_action = RETRY_DEDUPED`，绝不重复计入返修；`WITHDRAWN` 终态拒绝任何重新打开证据的上报，抛 `AlterationStateConflictError`。
+- 截单扩量结论 `ScaleupDecision` 冻结三类版本与依据：实验版本（`experiment_rev_no`、`config_hash`、`active_block`、`experiment_status`）、证据摘要 `evidence_digest`（对 `(order_id, evidence_status, event_id)` 规范化排序后取 SHA-256，输入顺序无关）、逐订单 `evidence_orders` 快照。
+- 证据充分性三闸门（`ScaleupGuardrailConfig`，默认 `min_closed_orders=30`、`max_pending_ratio=0.15`、`max_closed_alteration_rate=0.085`）：
+  - 结案量 `closed_orders = CLOSED_CLEAN + ALTERATION` 不足 → `HOLD_INSUFFICIENT_EVIDENCE`，原因码 `MIN_CLOSED_ORDER_VOLUME_NOT_MET`；
+  - 待改衣占比 `pending_orders / total_evidence_orders` 超限 → 同一 HOLD 结论追加 `PENDING_ALTERATION_RATIO_TOO_HIGH`；
+  - 结案返修率 `alteration_orders / closed_orders` 越限 → `SCALE_UP_GUARDRAIL_BLOCKED`，原因码 `CLOSED_ALTERATION_RATE_BREACH`，优先级高于 HOLD；
+  - 无任何证据 → HOLD 且带 `NO_EVIDENCE_AVAILABLE`。仅全部闸门通过才给 `SCALE_UP_APPROVED`，建议试做量 = 当前量 + `scale_up_step`。
+- 结论写入在单个 `BEGIN IMMEDIATE` 事务内复核：实验必须仍为 `ACTIVE`，否则抛 `ExperimentNotActiveError`，已撤下（`ROLLED_BACK`/`TRIPPED`）版本拿不到扩量结论；事务内重算证据摘要与服务侧快照不一致时抛 `EvidenceConflictError`，服务侧重载快照后只重试一次。
+- 迟到撤回 `WITHDRAWAL` 在同一事务内把所有经 `scaleup_evidence_refs` 引用该订单且仍 `reusable=1` 的结论置为失效（`invalidation_trigger=LATE_WITHDRAWAL`）；实验 `ROLLBACK`/`TRIP` 翻转状态的同一事务批量失效该实验全部可复用结论（`EXPERIMENT_ROLLBACK` / `EXPERIMENT_BREAKER_TRIP`），失效动作写入 `scaleup_invalidation_log`。
+- 回读结论时实时复核实验版本与逐订单证据状态，漂移写入 `readback_warnings`（`EXPERIMENT_REV_DRIFT`、`EXPERIMENT_CONFIG_HASH_DRIFT`、`EXPERIMENT_NOT_ACTIVE_ANYMORE`、`EVIDENCE_STATE_DRIFT`），但冻结快照本身不可变，审计可同时看到结论当时依据与当前实况。

@@ -1,0 +1,253 @@
+{
+  "scaleup_cutoff_scenarios": {
+    "healthy_expansion": {
+      "exp_id": "EXP_SAVILE_ARMHOLE_V2",
+      "cutoff_utc": "2026-12-08T12:00:00Z",
+      "current_trial_quota": 40,
+      "alteration_events": [
+        {
+          "order_id": "ORD-SC-001",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-002",
+          "event_type": "ALTERATION",
+          "detail": "minor_fit_adjustment"
+        },
+        {
+          "order_id": "ORD-SC-003",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-004",
+          "event_type": "PENDING",
+          "detail": "still_at_tailor"
+        },
+        {
+          "order_id": "ORD-SC-005",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-006",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-007",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-008",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-009",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-010",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-011",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-012",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-013",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-014",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-015",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-016",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-017",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-018",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-019",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-020",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-021",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-022",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-023",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-024",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-025",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-026",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-027",
+          "event_type": "ALTERATION",
+          "detail": "minor_fit_adjustment"
+        },
+        {
+          "order_id": "ORD-SC-028",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-029",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-030",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-031",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-032",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-033",
+          "event_type": "PENDING",
+          "detail": "still_at_tailor"
+        },
+        {
+          "order_id": "ORD-SC-034",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-SC-035",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        }
+      ],
+      "retry_duplicate": {
+        "order_id": "ORD-SC-002",
+        "event_type": "ALTERATION",
+        "detail": "waist_suppression_retransmit"
+      },
+      "late_withdrawal": {
+        "order_id": "ORD-SC-027",
+        "event_type": "WITHDRAWAL",
+        "detail": "alteration_withdrawn_after_cutoff"
+      }
+    },
+    "pending_heavy_hold": {
+      "exp_id": "EXP_DROP_WAIST_TAPER_V3",
+      "cutoff_utc": "2026-12-08T12:00:00Z",
+      "current_trial_quota": 25,
+      "alteration_events": [
+        {
+          "order_id": "ORD-DW-001",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-002",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-003",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-004",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-005",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-006",
+          "event_type": "PENDING",
+          "detail": "queued_for_alter"
+        },
+        {
+          "order_id": "ORD-DW-007",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-DW-008",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-DW-009",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        },
+        {
+          "order_id": "ORD-DW-010",
+          "event_type": "CLOSED_CLEAN",
+          "detail": "first_fit_success"
+        }
+      ]
+    }
+  }
+}

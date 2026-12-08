@@ -16,6 +16,7 @@
 | `suit_exp_registry` | WAL 乐观锁实验状态流转与下游三模块缓存失效广播 | `POST /api/tailor/registry/mutate` | `src/tailor_fit_ab/suit_exp_registry/service.py` | `tests/test_suit_exp_registry.py` |
 | `bespoke_ab_ledger` | SHA-256 哈希链裁决/熔断流水与 `fsync + os.replace` 原子导出 | `GET /api/tailor/ledger/records` / `POST /api/tailor/ledger/snapshot` | `src/tailor_fit_ab/bespoke_ab_ledger/service.py` | `tests/test_bespoke_ab_ledger.py` |
 | `tailor_ab_probe` | 分桶均匀性、置换不变性、精度对账与 OOD 敏感度探针 | `POST /api/tailor/probe/audit` | `src/tailor_fit_ab/tailor_ab_probe/service.py` | `tests/test_tailor_ab_probe.py` |
+| `scaleup_decision` | 截单返修证据幂等状态机、证据充分性三闸门、扩量结论冻结与迟到撤回/回滚联动失效 | `CLI scaleup` / `POST /api/tailor/scaleup/decide` | `src/tailor_fit_ab/scaleup_decision/service.py` | `tests/test_scaleup_decision.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -28,11 +29,18 @@
 | 离线评测遇到空队列或全返修负例桶 | 分母为零崩溃或虚高正提升误导上线 | 显式返回 `EMPTY_COHORT` 与 `ALL_NEGATIVE_BUCKET` 状态码并安全置零分母敏感指标 | `src/tailor_fit_ab/tailor_uplift_eval/service.py` | `tests/test_tailor_uplift_eval.py::TestTailorUpliftEval::test_empty_and_all_negative_cohort_guards` |
 | 分布外稀缺体型与平坦不确定 Logits | 高置信错派试验版型推高成衣返修率 | 采用 Helmholtz 自由能与遥测 Z 范数双门限拒判并自动回切 `baseline_bespoke_block` | `src/tailor_fit_ab/alter_fault_breaker/service.py` | `tests/test_alter_fault_breaker.py::TestAlterFaultBreaker::test_helmholtz_free_energy_and_znorm_ood_trip` |
 | 实验发版/熔断/回滚后缓存未同步更新 | 下游仲裁、熔断与台账继续读取陈旧配置 | 注册中心更新 `config_hash` 后同步失效 `block_ortho_matrix`、`alter_fault_breaker`、`bespoke_ab_ledger` 缓存 | `src/tailor_fit_ab/suit_exp_registry/service.py` | `tests/test_suit_exp_registry.py::TestSuitExpRegistry::test_transition_invalidates_downstream_caches` |
+| 截单时返修记录滞后，缺的多是仍在改衣的订单 | 证据不全就拍板扩量，或永远等不齐数据无法定次日试做量 | 显式区分 `PENDING`/`CLOSED_CLEAN`/`ALTERATION` 证据态，按结案量、待改衣占比、结案返修率三闸门输出 `SCALE_UP_APPROVED` / `HOLD_INSUFFICIENT_EVIDENCE` / `SCALE_UP_GUARDRAIL_BLOCKED` | `src/tailor_fit_ab/scaleup_decision/service.py` | `tests/test_scaleup_decision.py::TestScaleUpVerdict` |
+| 同一订单返修回传重试或乱序重发 | 同一笔返修被重复计数，虚高返修率 | `(exp_id, order_id)` 唯一键 + 证据状态机，重复回传只累加 `retry_count`（`RETRY_DEDUPED`），撤回为终态且拒绝重开 | `src/tailor_fit_ab/suit_wal_store.py` | `tests/test_scaleup_decision.py::TestAlterationEvidenceIngestion` |
+| 撤回记录在截单结论之后才迟到生效 | 已发出的扩量结论继续引用失效返修，门店据此错误扩量 | 撤回事务内按 `scaleup_evidence_refs` 反查并原子失效所有引用该订单的可复用结论，回读暴露 `LATE_WITHDRAWAL` 与证据漂移告警 | `src/tailor_fit_ab/suit_wal_store.py` | `tests/test_scaleup_decision.py::TestLateWithdrawalInvalidation` |
+| 回滚/熔断与截单评测并发 | 已撤下的试验版仍拿到扩量结论 | 结论写入事务内复核实验必须 `ACTIVE` 否则抛 `ExperimentNotActiveError`；`ROLLBACK`/`TRIP` 在状态翻转同一事务批量失效存量结论 | `src/tailor_fit_ab/suit_wal_store.py` | `tests/test_scaleup_decision.py::TestRollbackConcurrency::test_concurrent_rollback_and_evaluation_never_leaves_usable_decision` |
+| 事后审计无法还原结论依据的版本与订单 | 结论与当时实验版本、证据快照脱节，责任不可追溯 | 结论冻结 `rev_no`/`config_hash`/`active_block`、顺序无关 `evidence_digest` 与逐订单快照，回读实时比对并输出漂移告警，快照本身不可变 | `src/tailor_fit_ab/scaleup_decision/contracts.py` | `tests/test_scaleup_decision.py::TestScaleUpVerdict::test_healthy_evidence_approves_scale_up_with_frozen_snapshot` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与缓存一致性**：每次实验状态变迁在单事务内递增 `rev_no` 并重算 `config_hash`，提交后立即失效下游三个配置缓存，消除跨阶段配置错位。
 - **确定性分流与幂等重放**：相同 `order_id`/`fitter_id`、layer salt 与激活实验集合下，SHA-256 盐值分桶与仲裁胜出结果完全可复现。
 - **台账哈希链与原子导出**：每条台账记录通过 `prev_hash` 锚定前驱摘要，导出采用同目录临时文件写入、`flush`、`os.fsync` 与 `os.replace` 原子替换。
+- **扩量结论可复用性单向失效**：`reusable` 只能从 1 变 0；迟到撤回按订单引用失效、回滚/熔断按实验批量失效，且与触发事件处于同一 WAL 事务，任何串行化顺序下撤下版本都不存在可复用扩量结论。
+- **结论依据不可变、实况可对照**：结论快照（版本三元组、证据摘要、订单列表）写入后不再改写；回读时另行计算实时漂移告警，保证审计能同时看到"结论当时凭什么"和"现在发生了什么"。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库实现，零第三方运行时依赖，离线自足运行，兼容 `linux/arm64` 与 `linux/amd64` 容器环境。

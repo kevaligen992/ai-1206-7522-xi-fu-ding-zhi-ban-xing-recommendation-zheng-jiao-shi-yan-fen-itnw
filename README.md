@@ -14,6 +14,7 @@
 - `src/tailor_fit_ab/suit_exp_registry/`：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观锁的实验发版/熔断/回滚注册中心与下游缓存失效广播
 - `src/tailor_fit_ab/bespoke_ab_ledger/`：SHA-256 哈希链分流与熔断流水台账及 `fsync + os.replace` 原子 JSON 快照导出
 - `src/tailor_fit_ab/tailor_ab_probe/`：离线分桶均匀性校准、置换不变性、极端 Logits 精度对账与 OOD 敏感度探针
+- `src/tailor_fit_ab/scaleup_decision/`：门店截单扩量决策——返修证据幂等状态机、证据充分性三闸门、结论版本/订单依据冻结与迟到撤回、回滚联动失效
 - `src/tailor_fit_ab/suit_wal_store.py`：SQLite WAL 事务存储与阻塞路径降级容错层
 - `src/tailor_fit_ab/pipeline.py`：端到端编排器
 - `src/tailor_fit_ab/cli.py`：结构化 JSON 命令行入口
@@ -31,6 +32,15 @@ PYTHONPATH=src python3 -m tailor_fit_ab.cli degraded
 PYTHONPATH=src python3 -m tailor_fit_ab.cli assign --order-id ORD-901 --fitter-id FTR-12 --chest-cm 102.0 --waist-cm 86.0
 PYTHONPATH=src python3 -m tailor_fit_ab.cli breaker --order-id ORD-901 --alteration-rate 0.145
 PYTHONPATH=src python3 -m tailor_fit_ab.cli eval
+
+# 门店截单扩量工作流：证据幂等入库 → 扩量结论 → 迟到撤回失效 → 证据不足 HOLD → 回滚批量失效
+PYTHONPATH=src python3 -m tailor_fit_ab.cli scaleup --action demo
+PYTHONPATH=src python3 -m tailor_fit_ab.cli scaleup --action evidence \
+  --exp-id EXP_SAVILE_ARMHOLE_V2 --order-id ORD-1001 --event-type ALTERATION
+PYTHONPATH=src python3 -m tailor_fit_ab.cli scaleup --action decide \
+  --exp-id EXP_SAVILE_ARMHOLE_V2 --cutoff-utc 2026-12-08T12:00:00Z --current-trial-quota 40
+PYTHONPATH=src python3 -m tailor_fit_ab.cli scaleup --action read --decision-id SCD-...
+PYTHONPATH=src python3 -m tailor_fit_ab.cli scaleup --action list
 
 # 启动 HTTP API 服务（默认 8000，Compose 映射 20022:8000）
 PYTHONPATH=src python3 -m tailor_fit_ab.server --host 0.0.0.0 --port 8000
@@ -50,3 +60,8 @@ PYTHONPATH=src python3 -m tailor_fit_ab.server --host 0.0.0.0 --port 8000
 - `POST /api/tailor/ledger/snapshot`：原子导出 JSON 审计快照
 - `POST /api/tailor/probe/audit`：执行离线敏感度与校准探针
 - `POST /api/tailor/pipeline/run`：串联分流、仲裁、熔断与记账的完整推荐流水线
+- `POST /api/tailor/scaleup/evidence`：幂等回传返修证据（`PENDING` / `CLOSED_CLEAN` / `ALTERATION` / `WITHDRAWAL`，同订单重试不重复计返修）
+- `GET /api/tailor/scaleup/evidence?exp_id=...`：查询实验下全部返修证据行
+- `POST /api/tailor/scaleup/decide`：门店截单扩量结论，冻结试验版本（rev/config_hash/block）与逐订单依据；撤下版本返回 409
+- `GET /api/tailor/scaleup/decision?decision_id=...`：回读结论，附实时版本/证据漂移告警
+- `GET /api/tailor/scaleup/decisions?exp_id=...`：列出扩量结论（含历史失效结论）

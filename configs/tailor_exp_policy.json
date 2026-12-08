@@ -14,6 +14,12 @@
     "max_ece": 0.08,
     "min_orders_per_cohort": 20
   },
+  "scaleup_guardrails": {
+    "min_closed_orders": 30,
+    "max_pending_ratio": 0.15,
+    "max_closed_alteration_rate": 0.085,
+    "scale_up_step": 10
+  },
   "bucketing": {
     "modulo": 10000,
     "hash_algorithm": "sha256"

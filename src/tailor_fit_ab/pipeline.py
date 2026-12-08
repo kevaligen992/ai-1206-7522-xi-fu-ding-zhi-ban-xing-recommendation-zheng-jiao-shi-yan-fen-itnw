@@ -35,6 +35,11 @@ from tailor_fit_ab.tailor_uplift_eval.service import (
     TailorUpliftEvaluator,
     cohort_from_dict,
 )
+from tailor_fit_ab.scaleup_decision.contracts import (
+    ScaleupDecisionRequest,
+    ScaleupGuardrailConfig,
+)
+from tailor_fit_ab.scaleup_decision.service import ScaleupDecisionService
 
 
 def _default_project_root() -> Path:
@@ -89,6 +94,13 @@ class TailorFitOrchestrator:
             max_ece=float(u_cfg["max_ece"]),
             min_orders_per_cohort=int(u_cfg["min_orders_per_cohort"]),
         )
+        s_cfg = self.policy["scaleup_guardrails"]
+        self.scaleup_config = ScaleupGuardrailConfig(
+            min_closed_orders=int(s_cfg["min_closed_orders"]),
+            max_pending_ratio=float(s_cfg["max_pending_ratio"]),
+            max_closed_alteration_rate=float(s_cfg["max_closed_alteration_rate"]),
+            scale_up_step=int(s_cfg["scale_up_step"]),
+        )
         self.ledger = BespokeAbLedger(store=self.store)
         self.registry = SuitExpRegistry(
             store=self.store,
@@ -96,6 +108,10 @@ class TailorFitOrchestrator:
             breaker_service=self.breaker,
             ledger_service=self.ledger,
             baseline_block=str(self.policy["baseline_block"]),
+        )
+        self.scaleup_service = ScaleupDecisionService(
+            store=self.store,
+            config=self.scaleup_config,
         )
         self.probe = TailorAbProbe()
 
@@ -244,7 +260,94 @@ class TailorFitOrchestrator:
             config_hash=receipt.new_config_hash,
             payload=receipt.to_dict(),
         )
-        return receipt.to_dict()
+        receipt_dict = receipt.to_dict()
+        invalidated = list(receipt.invalidated_scaleup_decisions)
+        receipt_dict["invalidated_scaleup_decisions"] = invalidated
+        if invalidated:
+            self.ledger.record_event(
+                event_type="SCALEUP_BATCH_INVALIDATION",
+                order_id=f"SYS-{receipt.exp_id}-REV{receipt.new_rev}",
+                exp_id=receipt.exp_id,
+                block_id=receipt.active_block,
+                config_hash=receipt.new_config_hash,
+                payload={
+                    "trigger": cmd.action.upper(),
+                    "reason": cmd.reason,
+                    "decision_ids": invalidated,
+                },
+            )
+        return receipt_dict
+
+    def ingest_alteration_evidence(self, payload: dict[str, Any]) -> dict[str, Any]:
+        record = self.scaleup_service.ingest_alteration_event_from_dict(payload)
+        event_type = f"ALTERATION_EVIDENCE_{record.event_type}"
+        self.ledger.record_event(
+            event_type=event_type,
+            order_id=record.order_id,
+            exp_id=record.exp_id,
+            block_id=self.active_block_of(record.exp_id),
+            config_hash=self.active_config_hash(),
+            payload=record.to_dict(),
+        )
+        out = record.to_dict()
+        if record.invalidated_decision_ids:
+            self.ledger.record_event(
+                event_type="SCALEUP_LATE_WITHDRAWAL_INVALIDATION",
+                order_id=record.order_id,
+                exp_id=record.exp_id,
+                block_id=self.active_block_of(record.exp_id),
+                config_hash=self.active_config_hash(),
+                payload={
+                    "trigger": "LATE_WITHDRAWAL",
+                    "order_id": record.order_id,
+                    "decision_ids": list(record.invalidated_decision_ids),
+                },
+            )
+        return out
+
+    def active_block_of(self, exp_id: str) -> str:
+        experiment = self.registry.get_experiment(exp_id)
+        return experiment.active_block if experiment is not None else str(self.policy["baseline_block"])
+
+    def decide_scale_up(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = ScaleupDecisionRequest(
+            exp_id=str(payload["exp_id"]),
+            cutoff_utc=str(payload["cutoff_utc"]),
+            current_trial_quota=int(payload.get("current_trial_quota", 0)),
+            config_hash=str(payload.get("config_hash") or self.active_config_hash()),
+        )
+        decision = self.scaleup_service.decide_scale_up(request)
+        decision_dict = decision.to_dict()
+        self.ledger.record_event(
+            event_type="SCALEUP_DECISION",
+            order_id=f"SYS-{request.exp_id}-{decision.decision_id}",
+            exp_id=request.exp_id,
+            block_id=decision.active_block,
+            config_hash=decision.config_hash,
+            payload=decision_dict,
+        )
+        return decision_dict
+
+    def read_scale_up_decision(self, decision_id: str) -> dict[str, Any]:
+        return self.scaleup_service.read_decision(decision_id).to_dict()
+
+    def list_scale_up_decisions(self, exp_id: str | None = None) -> dict[str, Any]:
+        decisions = self.scaleup_service.list_decisions(exp_id)
+        return {
+            "config_hash": self.active_config_hash(),
+            "exp_id": exp_id,
+            "count": len(decisions),
+            "decisions": [d.to_dict() for d in decisions],
+        }
+
+    def list_alteration_evidence(self, exp_id: str) -> dict[str, Any]:
+        records = self.scaleup_service.list_alteration_events(exp_id)
+        return {
+            "exp_id": exp_id,
+            "config_hash": self.active_config_hash(),
+            "count": len(records),
+            "events": [r.to_dict() for r in records],
+        }
 
     def run_uplift_analysis(
         self,
@@ -288,6 +391,86 @@ class TailorFitOrchestrator:
             "probe_audit": probe_report.to_dict(),
             "ledger_chain": audit.to_dict(),
             "export_receipt": export_receipt.to_dict(),
+        }
+
+    def run_scaleup_workflow(self) -> dict[str, Any]:
+        """Exercise the cut-off scale-up workflow: idempotency, late withdrawal, hold and rollback."""
+        doc = load_json_resource(self.sample_dir / "scaleup_cutoff_cases.json")
+        scenarios = doc["scaleup_cutoff_scenarios"]
+
+        healthy = scenarios["healthy_expansion"]
+        healthy_ingest = [
+            self.ingest_alteration_evidence(
+                {
+                    "exp_id": healthy["exp_id"],
+                    "order_id": evt["order_id"],
+                    "event_type": evt["event_type"],
+                    "detail": evt["detail"],
+                    "cutoff_utc": healthy["cutoff_utc"],
+                }
+            )
+            for evt in healthy["alteration_events"]
+        ]
+        # Re-transmitted callback for the same order must not double-count the alteration.
+        retry_receipt = self.ingest_alteration_evidence(
+            {
+                "exp_id": healthy["exp_id"],
+                **healthy["retry_duplicate"],
+                "cutoff_utc": healthy["cutoff_utc"],
+            }
+        )
+        first_decision = self.decide_scale_up(healthy)
+
+        # A late withdrawal lands after the cut-off decision was issued.
+        withdrawal_receipt = self.ingest_alteration_evidence(
+            {
+                "exp_id": healthy["exp_id"],
+                **healthy["late_withdrawal"],
+                "cutoff_utc": healthy["cutoff_utc"],
+            }
+        )
+        readback_after_withdrawal = self.read_scale_up_decision(
+            first_decision["decision_id"]
+        )
+
+        hold_case = scenarios["pending_heavy_hold"]
+        hold_ingest = [
+            self.ingest_alteration_evidence(
+                {
+                    "exp_id": hold_case["exp_id"],
+                    "order_id": evt["order_id"],
+                    "event_type": evt["event_type"],
+                    "detail": evt["detail"],
+                    "cutoff_utc": hold_case["cutoff_utc"],
+                }
+            )
+            for evt in hold_case["alteration_events"]
+        ]
+        hold_decision = self.decide_scale_up(hold_case)
+
+        # Rolled-back experiment versions must not be able to obtain a decision.
+        rollback_receipt = self.transition_experiment(
+            {
+                "exp_id": hold_case["exp_id"],
+                "action": "ROLLBACK",
+                "expected_rev": 1,
+                "actor": "store_cutoff_bot",
+                "reason": "pattern_version_pulled",
+            }
+        )
+
+        return {
+            "status": "scaleup_workflow_verified",
+            "config_hash": self.active_config_hash(),
+            "healthy_ingest_count": len(healthy_ingest),
+            "retry_receipt": retry_receipt,
+            "first_scaleup_decision": first_decision,
+            "late_withdrawal_receipt": withdrawal_receipt,
+            "readback_after_withdrawal": readback_after_withdrawal,
+            "hold_ingest_count": len(hold_ingest),
+            "hold_decision": hold_decision,
+            "rollback_receipt": rollback_receipt,
+            "all_decisions": self.list_scale_up_decisions(),
         }
 
     def run_degraded_workflow(self) -> dict[str, Any]:

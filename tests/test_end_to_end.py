@@ -272,5 +272,258 @@ class TestTailorFitEndToEnd(unittest.TestCase):
         self.assertEqual(len(receipt["invalidated_caches"]), 3)
 
 
+class TestScaleupEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "scaleup_e2e.sqlite3"
+        self.export_dir = Path(self.tmp_dir.name) / "exports"
+        self.project_root = Path(__file__).resolve().parents[1]
+        self.config_dir = self.project_root / "configs"
+        self.sample_dir = self.project_root / "sample_data"
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _build_orchestrator(self) -> TailorFitOrchestrator:
+        return TailorFitOrchestrator(
+            db_path=self.db_path,
+            config_dir=self.config_dir,
+            sample_dir=self.sample_dir,
+            export_dir=self.export_dir,
+        )
+
+    def _seed_healthy_evidence(self, orch: TailorFitOrchestrator, exp_id: str) -> None:
+        for seq in range(1, 34):
+            event_type = "ALTERATION" if seq in (3, 17) else "CLOSED_CLEAN"
+            orch.ingest_alteration_evidence(
+                {
+                    "exp_id": exp_id,
+                    "order_id": f"ORD-E2E-{seq:03d}",
+                    "event_type": event_type,
+                    "detail": "e2e_evidence",
+                    "cutoff_utc": "2026-12-08T12:00:00Z",
+                }
+            )
+        orch.ingest_alteration_evidence(
+            {
+                "exp_id": exp_id,
+                "order_id": "ORD-E2E-034",
+                "event_type": "PENDING",
+                "cutoff_utc": "2026-12-08T12:00:00Z",
+            }
+        )
+
+    def test_cli_scaleup_demo_subcommand(self) -> None:
+        buf = io.StringIO()
+        full_args = [
+            "--db-path",
+            str(self.db_path),
+            "--config-dir",
+            str(self.config_dir),
+            "--sample-dir",
+            str(self.sample_dir),
+            "--export-dir",
+            str(self.export_dir),
+            "scaleup",
+            "--action",
+            "demo",
+        ]
+        with redirect_stdout(buf):
+            code = cli_main(full_args)
+        self.assertEqual(code, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "scaleup_workflow_verified")
+        first = out["first_scaleup_decision"]
+        self.assertEqual(first["decision_code"], "SCALE_UP_APPROVED")
+        self.assertTrue(first["reusable"])
+        self.assertEqual(first["recommended_trial_quota"], 50)
+        # Version and order basis are both captured on the decision.
+        self.assertEqual(first["experiment_rev_no"], 1)
+        self.assertTrue(first["config_hash"])
+        self.assertEqual(len(first["evidence_orders"]), 35)
+        # Retry never duplicated the order evidence.
+        self.assertEqual(out["retry_receipt"]["ingest_action"], "RETRY_DEDUPED")
+        # Late withdrawal invalidated the decision that cited the order.
+        withdrawn_ids = out["late_withdrawal_receipt"]["invalidated_decision_ids"]
+        self.assertEqual(withdrawn_ids, [first["decision_id"]])
+        self.assertFalse(out["readback_after_withdrawal"]["reusable"])
+        self.assertEqual(
+            out["readback_after_withdrawal"]["invalidation_trigger"],
+            "LATE_WITHDRAWAL",
+        )
+        # Hold scenario keeps quota unchanged.
+        self.assertEqual(
+            out["hold_decision"]["decision_code"], "HOLD_INSUFFICIENT_EVIDENCE"
+        )
+        # Rollback batch-invalidated the hold experiment's decision in one txn.
+        self.assertEqual(
+            out["rollback_receipt"]["invalidated_scaleup_decisions"],
+            [out["hold_decision"]["decision_id"]],
+        )
+
+    def test_http_scaleup_flow_withdrawal_and_rollback_conflict(self) -> None:
+        orch = self._build_orchestrator()
+        exp_id = "EXP_SAVILE_ARMHOLE_V2"
+        self._seed_healthy_evidence(orch, exp_id)
+        server = create_server(host="127.0.0.1", port=0, orchestrator=orch)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Evidence listing endpoint.
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/evidence?exp_id={exp_id}",
+                timeout=3,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                listing = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(listing["count"], 34)
+
+            # Idempotent retry over HTTP must not add a second row.
+            retry_req = Request(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/evidence",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "order_id": "ORD-E2E-003",
+                        "event_type": "ALTERATION",
+                        "detail": "http_retry",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(retry_req, timeout=3) as resp:
+                retry_out = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(retry_out["ingest_action"], "RETRY_DEDUPED")
+                self.assertEqual(retry_out["retry_count"], 1)
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/evidence?exp_id={exp_id}",
+                timeout=3,
+            ) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["count"], 34)
+
+            # Cut-off decision.
+            decide_req = Request(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/decide",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "cutoff_utc": "2026-12-08T12:00:00Z",
+                        "current_trial_quota": 40,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(decide_req, timeout=3) as resp:
+                decision = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(decision["decision_code"], "SCALE_UP_APPROVED")
+            self.assertEqual(decision["recommended_trial_quota"], 50)
+            decision_id = decision["decision_id"]
+
+            # Readback exposes the frozen experiment version and order basis.
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/decision?decision_id={decision_id}",
+                timeout=3,
+            ) as resp:
+                readback = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(readback["experiment_rev_no"], 1)
+            self.assertEqual(readback["active_block"], "BLK_HIGH_ARMHOLE_SLIM")
+            self.assertEqual(len(readback["evidence_orders"]), 34)
+
+            # Late withdrawal over HTTP retracts the decision.
+            withdrawal_req = Request(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/evidence",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "order_id": "ORD-E2E-017",
+                        "event_type": "WITHDRAWAL",
+                        "detail": "http_late_withdrawal",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(withdrawal_req, timeout=3) as resp:
+                withdrawal = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(withdrawal["invalidated_decision_ids"], [decision_id])
+
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/decision?decision_id={decision_id}",
+                timeout=3,
+            ) as resp:
+                after = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(after["reusable"])
+            self.assertEqual(after["invalidation_trigger"], "LATE_WITHDRAWAL")
+
+            # A report on a withdrawn order is a 409 conflict.
+            bad_req = Request(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/evidence",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "order_id": "ORD-E2E-017",
+                        "event_type": "ALTERATION",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(bad_req, timeout=3)
+            self.assertEqual(ctx.exception.code, 409)
+
+            # Rollback: decision on the pulled version can never be (re)created.
+            rollback_req = Request(
+                f"http://127.0.0.1:{port}/api/tailor/registry/mutate",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "action": "ROLLBACK",
+                        "expected_rev": 1,
+                        "reason": "e2e_pull",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(rollback_req, timeout=3) as resp:
+                rollback = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(rollback["new_status"], "ROLLED_BACK")
+
+            decide_again = Request(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/decide",
+                data=json.dumps(
+                    {
+                        "exp_id": exp_id,
+                        "cutoff_utc": "2026-12-09T12:00:00Z",
+                        "current_trial_quota": 40,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(decide_again, timeout=3)
+            self.assertEqual(ctx.exception.code, 409)
+            payload = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertEqual(payload["code"], "ExperimentNotActiveError")
+
+            # Listing endpoint still returns the historical, now-invalid decision.
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/tailor/scaleup/decisions?exp_id={exp_id}",
+                timeout=3,
+            ) as resp:
+                listing = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(listing["count"], 1)
+            self.assertFalse(listing["decisions"][0]["reusable"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

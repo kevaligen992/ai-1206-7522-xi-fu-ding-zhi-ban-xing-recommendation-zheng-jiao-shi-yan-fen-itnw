@@ -82,6 +82,7 @@ class TransitionReceipt:
     invalidated_caches: tuple[str, ...]
     degraded_storage: bool
     fallback_reason: str
+    invalidated_scaleup_decisions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -98,4 +99,5 @@ class TransitionReceipt:
             "invalidated_caches": list(self.invalidated_caches),
             "degraded_storage": self.degraded_storage,
             "fallback_reason": self.fallback_reason,
+            "invalidated_scaleup_decisions": list(self.invalidated_scaleup_decisions),
         }
